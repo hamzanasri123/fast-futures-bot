@@ -1,0 +1,83 @@
+name: Test & Deploy to VPS
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & run tests
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pytest -v
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to VPS over SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          REPO_URL: https://github.com/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
+            echo "ERROR: Missing one of VPS_HOST, VPS_USER, or VPS_SSH_KEY secrets."
+            exit 1
+          fi
+
+          PORT="${VPS_PORT:-22}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
+            -i ~/.ssh/deploy_key -p "$PORT" "${VPS_USER}@${VPS_HOST}" \
+            "REPO_URL='$REPO_URL' bash -s" << 'EOF'
+            set -euo pipefail
+
+            APP_DIR="$HOME/fast-futures-bot"
+            if [ ! -d "$APP_DIR/.git" ]; then
+              git clone "$REPO_URL" "$APP_DIR"
+            fi
+
+            cd "$APP_DIR"
+            git fetch origin main
+            git reset --hard origin/main
+            mkdir -p data
+
+            if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+              echo "Deploying with Docker Compose..."
+              docker compose up -d --build
+              docker compose ps
+            elif command -v docker-compose >/dev/null 2>&1; then
+              echo "Deploying with docker-compose..."
+              docker-compose up -d --build
+              docker-compose ps
+            else
+              echo "Docker not found — deploying with Python virtualenv..."
+              python3 -m venv .venv
+              .venv/bin/pip install -q --upgrade pip
+              .venv/bin/pip install -q -r requirements.txt
+              pkill -f "bot.main" || true
+              nohup .venv/bin/python -m bot.main --config config.yaml > data/bot.log 2>&1 < /dev/null &
+              sleep 2
+              pgrep -af "bot.main"
+            fi
+          EOF
