@@ -35,6 +35,13 @@ class Position:
     entry_fee_usd: float = 0.0
     obi_at_entry: float = 0.0
     delta_at_entry: float = 0.0
+    peak_price: float = 0.0
+    breakeven_armed: bool = False
+    trailing_armed: bool = False
+
+    def __post_init__(self) -> None:
+        if self.peak_price <= 0.0:
+            self.peak_price = self.entry_price
 
 
 @dataclass

@@ -42,6 +42,18 @@ class FastFuturesBot:
         self._mid_samples: deque[tuple[float, float]] = deque()
         self._last_mid_sample_ts: float = 0.0
 
+        # Short-term EMA trend state (sampled once per second in O(1))
+        self.ema_fast: float = 0.0
+        self.ema_slow: float = 0.0
+        self._ema_samples: int = 0
+        self._last_ema_ts: float = 0.0
+        self._alpha_fast = 2.0 / (max(cfg.ema_fast_period, 2) + 1.0)
+        self._alpha_slow = 2.0 / (max(cfg.ema_slow_period, 3) + 1.0)
+
+        # Anti-chase rolling mid-price window (sampled every 0.5s)
+        self._chase_samples: deque[tuple[float, float]] = deque()
+        self._last_chase_ts: float = 0.0
+
         self.cooldown_until: float = 0.0
         self._stop_event = asyncio.Event()
 
@@ -55,8 +67,48 @@ class FastFuturesBot:
             _, old_vol = trades.popleft()
             self.trade_delta_usd -= old_vol
 
+    def _update_trend(self, mid: float, now: float) -> None:
+        """Update O(1) 1-second fast/slow EMAs on mid-price."""
+        if self._ema_samples == 0:
+            self.ema_fast = mid
+            self.ema_slow = mid
+            self._ema_samples = 1
+            self._last_ema_ts = now
+            return
+
+        if (now - self._last_ema_ts) >= 1.0:
+            self.ema_fast += self._alpha_fast * (mid - self.ema_fast)
+            self.ema_slow += self._alpha_slow * (mid - self.ema_slow)
+            self._ema_samples += 1
+            self._last_ema_ts = now
+
+    def _trend_allows(self, side: Side, mid: float) -> bool:
+        """Allow LONG only in short-term uptrend and SHORT only in short-term downtrend."""
+        if not self.cfg.use_trend_filter:
+            return True
+        if self._ema_samples < self.cfg.trend_warmup_samples:
+            return False
+        if side == Side.LONG:
+            return self.ema_fast >= self.ema_slow and mid >= self.ema_slow
+        return self.ema_fast <= self.ema_slow and mid <= self.ema_slow
+
+    def _update_anti_chase(self, mid: float, now: float) -> float:
+        """Return recent percentage move over anti_chase_window_sec."""
+        if (now - self._last_chase_ts) >= 0.5 or not self._chase_samples:
+            self._chase_samples.append((now, mid))
+            self._last_chase_ts = now
+
+        cutoff = now - self.cfg.anti_chase_window_sec
+        while len(self._chase_samples) > 1 and self._chase_samples[0][0] < cutoff:
+            self._chase_samples.popleft()
+
+        oldest_mid = self._chase_samples[0][1]
+        if oldest_mid <= 0.0:
+            return 0.0
+        return (mid - oldest_mid) / oldest_mid
+
     def _update_volatility(self, mid: float, now: float) -> float:
-        """Track rolling mid-price return std-dev (returns decimal volatility, e.g. 0.001 = 10 bps)."""
+        """Track rolling mid-price return std-dev (decimal volatility, e.g. 0.001 = 10 bps)."""
         if now - self._last_mid_sample_ts >= 0.5:
             self._mid_samples.append((now, mid))
             self._last_mid_sample_ts = now
@@ -81,7 +133,6 @@ class FastFuturesBot:
 
         mean = sum(returns) / len(returns)
         var = sum((r - mean) ** 2 for r in returns) / len(returns)
-        # Scale per-0.5s return std to ~30s horizon (~sqrt(60))
         vol = math.sqrt(var) * math.sqrt(60.0)
         self.telemetry.volatility_bps = vol * 10_000.0
         return vol
@@ -93,6 +144,54 @@ class FastFuturesBot:
         tp = min(max(vol * self.cfg.tp_vol_multiplier, self.cfg.min_tp_pct), self.cfg.max_tp_pct)
         sl = min(max(vol * self.cfg.sl_vol_multiplier, self.cfg.min_sl_pct), self.cfg.max_sl_pct)
         return tp, sl
+
+    def _update_breakeven_and_trailing(
+        self, pos: Position, mark_price: float
+    ) -> None:
+        """Advance SL to breakeven (+fees) and then trail behind peak price."""
+        if not self.cfg.use_breakeven_trailing:
+            return
+
+        if pos.side == Side.LONG:
+            if mark_price > pos.peak_price:
+                pos.peak_price = mark_price
+            gain_pct = (pos.peak_price - pos.entry_price) / pos.entry_price
+
+            if not pos.breakeven_armed and gain_pct >= self.cfg.breakeven_trigger_pct:
+                be_sl = pos.entry_price * (1.0 + self.cfg.breakeven_lock_pct)
+                if be_sl > pos.sl_price:
+                    pos.sl_price = be_sl
+                    pos.breakeven_armed = True
+                    log.info(
+                        f"[{self.symbol}] BREAKEVEN ARMED LONG | "
+                        f"NewSL={pos.sl_price:.4f} (Entry={pos.entry_price:.4f})"
+                    )
+
+            if gain_pct >= self.cfg.trailing_activate_pct:
+                trail_sl = pos.peak_price * (1.0 - self.cfg.trailing_distance_pct)
+                if trail_sl > pos.sl_price:
+                    pos.sl_price = trail_sl
+                    pos.trailing_armed = True
+        else:
+            if mark_price < pos.peak_price:
+                pos.peak_price = mark_price
+            gain_pct = (pos.entry_price - pos.peak_price) / pos.entry_price
+
+            if not pos.breakeven_armed and gain_pct >= self.cfg.breakeven_trigger_pct:
+                be_sl = pos.entry_price * (1.0 - self.cfg.breakeven_lock_pct)
+                if be_sl < pos.sl_price:
+                    pos.sl_price = be_sl
+                    pos.breakeven_armed = True
+                    log.info(
+                        f"[{self.symbol}] BREAKEVEN ARMED SHORT | "
+                        f"NewSL={pos.sl_price:.4f} (Entry={pos.entry_price:.4f})"
+                    )
+
+            if gain_pct >= self.cfg.trailing_activate_pct:
+                trail_sl = pos.peak_price * (1.0 + self.cfg.trailing_distance_pct)
+                if trail_sl < pos.sl_price:
+                    pos.sl_price = trail_sl
+                    pos.trailing_armed = True
 
     def process_trades_batch(self, trades: list[dict[str, Any]], now: float | None = None) -> None:
         """Ingest a batch of live trades in O(k) and update the O(1) rolling trade delta."""
@@ -132,15 +231,19 @@ class FastFuturesBot:
 
         mid = 0.5 * (best_bid + best_ask)
         vol = self._update_volatility(mid, ts)
+        self._update_trend(mid, ts)
+        recent_move = self._update_anti_chase(mid, ts)
 
-        # 1. Check active positions for instant TP / SL / Time-stop exit
+        # 1. Check active positions for breakeven/trailing + instant TP / SL / Time-stop exit
         positions = self.manager.active_positions.get(self.symbol)
         if positions:
             for pos in list(positions):
                 hold_sec = ts - pos.opened_at
                 if pos.side == Side.LONG:
+                    self._update_breakeven_and_trailing(pos, best_bid)
                     if best_bid <= pos.sl_price:
-                        await self.manager.close_position(pos, best_bid, "SL", now_mono=ts)
+                        reason = "TRAIL" if pos.trailing_armed else ("BE" if pos.breakeven_armed else "SL")
+                        await self.manager.close_position(pos, best_bid, reason, now_mono=ts)
                         self.cooldown_until = ts + self.cfg.cooldown_after_close_sec
                     elif best_bid >= pos.tp_price:
                         await self.manager.close_position(pos, pos.tp_price, "TP", now_mono=ts)
@@ -149,8 +252,10 @@ class FastFuturesBot:
                         await self.manager.close_position(pos, best_bid, "TIME", now_mono=ts)
                         self.cooldown_until = ts + self.cfg.cooldown_after_close_sec
                 else:  # SHORT
+                    self._update_breakeven_and_trailing(pos, best_ask)
                     if best_ask >= pos.sl_price:
-                        await self.manager.close_position(pos, best_ask, "SL", now_mono=ts)
+                        reason = "TRAIL" if pos.trailing_armed else ("BE" if pos.breakeven_armed else "SL")
+                        await self.manager.close_position(pos, best_ask, reason, now_mono=ts)
                         self.cooldown_until = ts + self.cfg.cooldown_after_close_sec
                     elif best_ask <= pos.tp_price:
                         await self.manager.close_position(pos, pos.tp_price, "TP", now_mono=ts)
@@ -226,27 +331,28 @@ class FastFuturesBot:
             self._record_latency(t0)
             return
 
-        # 6. Symmetric LONG & SHORT microstructure entry trigger
+        # 6. Symmetric LONG & SHORT microstructure entry trigger + trend & anti-chase filters
         spread_pct = (best_ask - best_bid) / best_bid
         if spread_pct < self.cfg.max_spread_pct:
             ask_top5_usd = sum(float(a[0]) * float(a[1]) for a in asks[:5])
             bid_top5_usd = sum(float(b[0]) * float(b[1]) for b in bids[:5])
+            min_sym_delta = self.cfg.min_delta_for_symbol(self.symbol)
 
-            long_delta_req = max(
-                self.cfg.min_trade_delta_usd, ask_top5_usd * self.cfg.min_delta_book_ratio
-            )
-            short_delta_req = max(
-                self.cfg.min_trade_delta_usd, bid_top5_usd * self.cfg.min_delta_book_ratio
-            )
+            long_delta_req = max(min_sym_delta, ask_top5_usd * self.cfg.min_delta_book_ratio)
+            short_delta_req = max(min_sym_delta, bid_top5_usd * self.cfg.min_delta_book_ratio)
 
             signal_side: Side | None = None
             limit_price = 0.0
             if obi > self.cfg.obi_threshold and delta_usd > long_delta_req:
-                signal_side = Side.LONG
-                limit_price = best_bid  # Join best bid for maker entry
+                chase_ok = (not self.cfg.use_anti_chase) or (recent_move <= self.cfg.max_recent_move_pct)
+                if chase_ok and self._trend_allows(Side.LONG, mid):
+                    signal_side = Side.LONG
+                    limit_price = best_bid
             elif obi < -self.cfg.obi_threshold and delta_usd < -short_delta_req:
-                signal_side = Side.SHORT
-                limit_price = best_ask  # Join best ask for maker entry
+                chase_ok = (not self.cfg.use_anti_chase) or (recent_move >= -self.cfg.max_recent_move_pct)
+                if chase_ok and self._trend_allows(Side.SHORT, mid):
+                    signal_side = Side.SHORT
+                    limit_price = best_ask
 
             if signal_side is not None:
                 size_usd = await self.manager.request_allocation(self.symbol, signal_side)
@@ -264,6 +370,7 @@ class FastFuturesBot:
                     log.info(
                         f"[{self.symbol}] SIGNAL {signal_side.value} | "
                         f"OBI={obi:+.2f} | 5sDelta=${delta_usd:+,.0f} | "
+                        f"15sMove={recent_move*10000:+.1f}bps | "
                         f"Spread={spread_pct*10000:.1f}bps -> Limit @ {limit_price:.4f}"
                     )
 
@@ -274,7 +381,6 @@ class FastFuturesBot:
         tel = self.telemetry
         tel.last_tick_proc_ms = elapsed_ms
         tel.ticks_processed += 1
-        # Exponential moving average for smooth telemetry
         if tel.ticks_processed == 1:
             tel.avg_tick_proc_ms = elapsed_ms
         else:
