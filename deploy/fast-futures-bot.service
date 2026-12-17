@@ -1,0 +1,16 @@
+[Unit]
+Description=Fast Binance USDT-M Perpetual Futures Paper Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/fast-futures-bot
+ExecStart=/opt/fast-futures-bot/.venv/bin/python -m bot.main --config /opt/fast-futures-bot/config.yaml
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

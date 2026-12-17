@@ -1,0 +1,51 @@
+# Fast Binance USDT-M Perpetual Futures Paper Bot Configuration
+symbols:
+  - "BTC/USDT:USDT"
+  - "ETH/USDT:USDT"
+  - "SOL/USDT:USDT"
+
+paper_mode: true
+leverage: 1.0
+orderbook_limit: 10
+
+# Portfolio & Risk Management
+starting_balance_usd: 10000.0
+allocation_pct_per_trade: 0.25
+max_concurrent_positions: 3
+max_positions_per_symbol: 1
+daily_max_drawdown_pct: 0.05
+
+# Binance USDT-M Futures VIP0 Fees
+maker_fee_rate: 0.0002
+taker_fee_rate: 0.0005
+
+# Microstructure Entry Trigger (LONG & SHORT symmetric)
+obi_threshold: 0.45
+trade_window_sec: 5.0
+min_trade_delta_usd: 10000.0
+min_delta_book_ratio: 0.25
+max_spread_pct: 0.0005
+
+# Continuous Trade-After-Trade Cycling
+order_timeout_sec: 15.0
+max_position_hold_sec: 180.0
+cooldown_after_fill_sec: 1.0
+cooldown_after_close_sec: 1.5
+cooldown_after_cancel_sec: 1.0
+
+# TP / SL (with dynamic 60s volatility scaling)
+tp_pct: 0.0025
+sl_pct: 0.0018
+dynamic_volatility_tpsl: true
+volatility_window_sec: 60.0
+tp_vol_multiplier: 2.5
+sl_vol_multiplier: 1.8
+min_tp_pct: 0.0015
+max_tp_pct: 0.0080
+min_sl_pct: 0.0012
+max_sl_pct: 0.0060
+
+# Logging & Persistence
+status_interval_sec: 30.0
+data_dir: "data"
+log_level: "INFO"

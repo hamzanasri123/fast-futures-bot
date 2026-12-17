@@ -1,0 +1,15 @@
+services:
+  fast-futures-bot:
+    build: .
+    container_name: fast-futures-bot
+    restart: unless-stopped
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data
+    environment:
+      - BOT_LOG_LEVEL=INFO
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
